@@ -253,7 +253,7 @@ func DefaultAppProxy() AppProxyConfig {
 		AppActions:      map[string]string{},
 		AppProcessMap:   map[string]string{},
 		AppPathMap:      map[string]string{},
-		MetaAutoRouting: true,
+		MetaAutoRouting: false,
 		MetaRuleSource:  "metacubex",
 		MetaRoutingMode: "bypass_cn",
 		MetaBlockAds:    false,
@@ -271,7 +271,7 @@ func DefaultPowerSaver() PowerSaverConfig {
 
 func DefaultState() State {
 	return State{
-		Version:       1,
+		Version:       2,
 		SelectedGroup: 0,
 		NextID:        100,
 		Groups: []Group{
@@ -320,6 +320,10 @@ func Open(dataDir string) (*Store, error) {
 
 func mergeDefaults(st State) State {
 	def := DefaultState()
+	if st.Version < 2 {
+		st.AppProxy.MetaAutoRouting = false
+		st.Version = 2
+	}
 	if st.NextID < 100 {
 		st.NextID = 100
 	}
