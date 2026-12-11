@@ -11,8 +11,11 @@ import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.net.VpnService;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
+import android.widget.Toast;
 
 import java.io.File;
 import java.io.FileDescriptor;
@@ -47,10 +50,16 @@ public class NekoboxVpnService extends VpnService {
         return START_STICKY;
     }
 
+    private void showToast(String msg) {
+        new Handler(Looper.getMainLooper()).post(() ->
+                Toast.makeText(getApplicationContext(), msg, Toast.LENGTH_LONG).show());
+    }
+
     private void startVpnInternal(long profileId) {
         try {
             if (!CoreProcessManager.ensureStarted(this)) {
                 Log.e(TAG, "Core failed to start before VPN establishment");
+                showToast("内核启动失败");
                 stopVpnInternal();
                 return;
             }
@@ -79,6 +88,7 @@ public class NekoboxVpnService extends VpnService {
             ParcelFileDescriptor pfd = builder.establish();
             if (pfd == null) {
                 Log.e(TAG, "VpnService.Builder.establish() returned null (permission missing)");
+                showToast("创建 Android VPN 隧道失败，请确认已授予 VPN 权限");
                 stopVpnInternal();
                 return;
             }
@@ -86,20 +96,23 @@ public class NekoboxVpnService extends VpnService {
 
             if (!sendTunFdToCore(pfd.getFileDescriptor())) {
                 Log.e(TAG, "Failed to transfer TUN fd to libnekobox_core.so");
+                showToast("传递 TUN 通道至内核失败");
                 stopVpnInternal();
                 return;
             }
 
             String body = profileId > 0 ? ("{\"profileId\":" + profileId + "}") : "{}";
-            int code = CoreProcessManager.postJson("/api/connect", body);
-            if (code >= 200 && code < 300) {
+            CoreProcessManager.HttpResult res = CoreProcessManager.postJsonDetailed("/api/connect", body);
+            if (res.code >= 200 && res.code < 300) {
                 promoteForeground("WhyNet / NekoBox 混合加速 VPN 运行中");
             } else {
-                Log.e(TAG, "Core /api/connect failed with HTTP " + code);
+                Log.e(TAG, "Core /api/connect failed HTTP " + res.code + ": " + res.body);
+                showToast("连接失败 (" + res.code + "): " + res.body);
                 stopVpnInternal();
             }
         } catch (Throwable t) {
             Log.e(TAG, "Error starting VPN", t);
+            showToast("启动 VPN 异常: " + t.getMessage());
             stopVpnInternal();
         }
     }
@@ -205,10 +218,17 @@ public class NekoboxVpnService extends VpnService {
                 .addAction(0, "断开连接", stopPi)
                 .build();
 
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-        } else {
-            startForeground(NOTIF_ID, notif);
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            } else {
+                startForeground(NOTIF_ID, notif);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "startForeground fallback: " + t.getMessage());
+            try {
+                startForeground(NOTIF_ID, notif);
+            } catch (Throwable ignored) {}
         }
     }
 

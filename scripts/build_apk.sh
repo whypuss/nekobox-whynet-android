@@ -16,7 +16,7 @@ NDK_BIN="${NDK_DIR}/toolchains/llvm/prebuilt/darwin-x86_64/bin"
 [[ ! -d "$NDK_BIN" ]] && NDK_BIN="${NDK_DIR}/toolchains/llvm/prebuilt/darwin-arm64/bin"
 [[ ! -d "$NDK_BIN" ]] && NDK_BIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
-VERSION="${VERSION:-1.7.0}"
+VERSION="${VERSION:-1.7.1}"
 ABIS="${ABIS:-arm64-v8a}" # Set ABIS="arm64-v8a x86_64" for universal arm64 + emulator APK
 
 for req in "$BUILD_TOOLS/aapt2" "$BUILD_TOOLS/d8" "$BUILD_TOOLS/zipalign" "$BUILD_TOOLS/apksigner" "$PLATFORM_JAR"; do

@@ -159,9 +159,9 @@ public final class CoreProcessManager {
             conn = (HttpURLConnection) u.openConnection();
             conn.setConnectTimeout(500);
             conn.setReadTimeout(800);
-            conn.setRequestProperty("X-Nekobox-Token", getApiToken());
+            conn.setRequestProperty("X-Neko-Token", getApiToken());
             int code = conn.getResponseCode();
-            return code >= 200 && code < 500;
+            return code == 200;
         } catch (Throwable ignored) {
             return false;
         } finally {
@@ -169,24 +169,48 @@ public final class CoreProcessManager {
         }
     }
 
+    public static final class HttpResult {
+        public final int code;
+        public final String body;
+        public HttpResult(int code, String body) {
+            this.code = code;
+            this.body = body;
+        }
+    }
+
     public static int postJson(String path, String jsonBody) {
+        return postJsonDetailed(path, jsonBody).code;
+    }
+
+    public static HttpResult postJsonDetailed(String path, String jsonBody) {
         HttpURLConnection conn = null;
         try {
             URL u = new URL(BASE_URL + path);
             conn = (HttpURLConnection) u.openConnection();
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(3000);
-            conn.setReadTimeout(12000);
+            conn.setReadTimeout(15000);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            conn.setRequestProperty("X-Nekobox-Token", getApiToken());
+            conn.setRequestProperty("X-Neko-Token", getApiToken());
             byte[] payload = (jsonBody == null ? "{}" : jsonBody).getBytes("UTF-8");
             conn.getOutputStream().write(payload);
             conn.getOutputStream().flush();
-            return conn.getResponseCode();
+            int code = conn.getResponseCode();
+            InputStream stream = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            StringBuilder sb = new StringBuilder();
+            if (stream != null) {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(stream, "UTF-8"))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        sb.append(line);
+                    }
+                }
+            }
+            return new HttpResult(code, sb.toString());
         } catch (Throwable t) {
             Log.e(TAG, "postJson " + path + " failed", t);
-            return -1;
+            return new HttpResult(-1, t.getMessage() != null ? t.getMessage() : "network error");
         } finally {
             if (conn != null) conn.disconnect();
         }

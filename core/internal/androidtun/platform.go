@@ -130,6 +130,7 @@ func (p *Platform) OpenInterface(options *tun.Options, _ option.TunPlatformOptio
 	options.Name = "tun0"
 	options.AutoRoute = false
 	options.StrictRoute = false
+	options.GSO = false
 
 	var addrs []netip.Addr
 	for _, pref := range options.Inet4Address {

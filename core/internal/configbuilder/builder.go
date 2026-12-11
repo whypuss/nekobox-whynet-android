@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -107,18 +108,27 @@ func BuildSingBoxConfig(st store.State, profile store.Profile, opts BuildOptions
 			bind = "0.0.0.0"
 		}
 		if useTUN {
+			isAndroid := runtime.GOOS == "android"
 			tunStack := "gvisor"
-			if power.MixedTunStack {
+			if power.MixedTunStack && !isAndroid {
 				tunStack = "mixed"
+			}
+			ifaceName := "utun99"
+			autoRoute := true
+			strictRoute := true
+			if isAndroid {
+				ifaceName = "tun0"
+				autoRoute = false
+				strictRoute = false
 			}
 			tunIn := map[string]any{
 				"type":                     "tun",
 				"tag":                      TagTUN,
-				"interface_name":           "utun99",
+				"interface_name":           ifaceName,
 				"address":                  []string{"172.19.0.1/30"},
 				"mtu":                      settings.MTU,
-				"auto_route":               true,
-				"strict_route":             true,
+				"auto_route":               autoRoute,
+				"strict_route":             strictRoute,
 				"stack":                    tunStack,
 				"endpoint_independent_nat": true,
 				"sniff":                    needSniff,
