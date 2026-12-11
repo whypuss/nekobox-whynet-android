@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package whynetbridge
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	Version1 byte = 0x01
+
+	HeaderSize     = 15
+	MaxPayloadSize = 256 * 1024
+	SessionIDSize  = 16
+	AuthBucketSec  = 30
+
+	MaxReorderWindow = 2048
+)
+
+const (
+	TypeHello    byte = 0x01
+	TypeHelloAck byte = 0x02
+	TypeOpenTCP  byte = 0x03
+	TypeOpenAck  byte = 0x04
+	TypeData     byte = 0x05
+	TypeFin      byte = 0x06
+	TypeRst      byte = 0x07
+	TypePing     byte = 0x08
+	TypePong     byte = 0x09
+	TypeUDPData  byte = 0x0A
+)
+
+const (
+	FlagDup      byte = 0x01
+	FlagHighPrio byte = 0x02
+	FlagEOF      byte = 0x04
+)
+
+const (
+	AddrIPv4   byte = 0x01
+	AddrDomain byte = 0x03
+	AddrIPv6   byte = 0x04
+)
+
+type Mode string
+
+const (
+	ModeHybrid Mode = "hybrid"
+	ModeRace   Mode = "race"
+	ModeUDP    Mode = "udp"
+	ModeTLS    Mode = "tls"
+)
+
+func ParseMode(s string) Mode {
+	switch Mode(strings.ToLower(strings.TrimSpace(s))) {
+	case ModeRace:
+		return ModeRace
+	case ModeUDP:
+		return ModeUDP
+	case ModeTLS:
+		return ModeTLS
+	default:
+		return ModeHybrid
+	}
+}
+
+func (m Mode) Byte() byte {
+	switch m {
+	case ModeRace:
+		return 2
+	case ModeUDP:
+		return 3
+	case ModeTLS:
+		return 4
+	default:
+		return 1
+	}
+}
+
+type Frame struct {
+	Version  byte
+	Type     byte
+	Flags    byte
+	StreamID uint32
+	Seq      uint32
+	Payload  []byte
+}
+
+func WriteFrame(w io.Writer, f *Frame) error {
+	if len(f.Payload) > MaxPayloadSize {
+		return fmt.Errorf("frame payload %d exceeds max %d", len(f.Payload), MaxPayloadSize)
+	}
+	ver := f.Version
+	if ver == 0 {
+		ver = Version1
+	}
+	buf := make([]byte, HeaderSize+len(f.Payload))
+	buf[0] = ver
+	buf[1] = f.Type
+	buf[2] = f.Flags
+	binary.BigEndian.PutUint32(buf[3:7], f.StreamID)
+	binary.BigEndian.PutUint32(buf[7:11], f.Seq)
+	binary.BigEndian.PutUint32(buf[11:15], uint32(len(f.Payload)))
+	copy(buf[HeaderSize:], f.Payload)
+	_, err := w.Write(buf)
+	return err
+}
+
+func ReadFrame(r io.Reader) (*Frame, error) {
+	var hdr [HeaderSize]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, err
+	}
+	if hdr[0] != Version1 {
+		return nil, fmt.Errorf("unsupported whynet version 0x%02x", hdr[0])
+	}
+	length := binary.BigEndian.Uint32(hdr[11:15])
+	if length > MaxPayloadSize {
+		return nil, fmt.Errorf("frame length %d exceeds max %d", length, MaxPayloadSize)
+	}
+	var payload []byte
+	if length > 0 {
+		payload = make([]byte, length)
+		if _, err := io.ReadFull(r, payload); err != nil {
+			return nil, err
+		}
+	}
+	return &Frame{
+		Version:  hdr[0],
+		Type:     hdr[1],
+		Flags:    hdr[2],
+		StreamID: binary.BigEndian.Uint32(hdr[3:7]),
+		Seq:      binary.BigEndian.Uint32(hdr[7:11]),
+		Payload:  payload,
+	}, nil
+}
+
+func NewSessionID() ([SessionIDSize]byte, error) {
+	var id [SessionIDSize]byte
+	_, err := io.ReadFull(rand.Reader, id[:])
+	return id, err
+}
+
+func CurrentAuthBucket(now time.Time) int64 {
+	return now.UTC().Unix() / AuthBucketSec
+}
+
+func AuthDigest(token string, sessionID [SessionIDSize]byte, bucket int64) [32]byte {
+	h := sha256.New()
+	h.Write([]byte(token))
+	h.Write([]byte(":"))
+	h.Write([]byte(hex.EncodeToString(sessionID[:])))
+	h.Write([]byte(":"))
+	h.Write([]byte(strconv.FormatInt(bucket, 10)))
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+type HelloPayload struct {
+	SessionID  [SessionIDSize]byte
+	TimeBucket int64
+	AuthDigest [32]byte
+	Mode       Mode
+	UpMbps     uint32
+	DownMbps   uint32
+}
+
+func EncodeHello(h HelloPayload) []byte {
+	buf := make([]byte, SessionIDSize+8+32+1+4+4)
+	copy(buf[0:16], h.SessionID[:])
+	binary.BigEndian.PutUint64(buf[16:24], uint64(h.TimeBucket))
+	copy(buf[24:56], h.AuthDigest[:])
+	buf[56] = h.Mode.Byte()
+	binary.BigEndian.PutUint32(buf[57:61], h.UpMbps)
+	binary.BigEndian.PutUint32(buf[61:65], h.DownMbps)
+	return buf
+}
+
+func EncodeAddr(addr string) ([]byte, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return nil, fmt.Errorf("invalid port %q", portStr)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			buf := make([]byte, 7)
+			buf[0] = AddrIPv4
+			copy(buf[1:5], ip4)
+			binary.BigEndian.PutUint16(buf[5:7], uint16(port))
+			return buf, nil
+		}
+		ip16 := ip.To16()
+		buf := make([]byte, 19)
+		buf[0] = AddrIPv6
+		copy(buf[1:17], ip16)
+		binary.BigEndian.PutUint16(buf[17:19], uint16(port))
+		return buf, nil
+	}
+	if len(host) == 0 || len(host) > 255 {
+		return nil, fmt.Errorf("invalid domain length %d", len(host))
+	}
+	buf := make([]byte, 4+len(host))
+	buf[0] = AddrDomain
+	buf[1] = byte(len(host))
+	copy(buf[2:2+len(host)], host)
+	binary.BigEndian.PutUint16(buf[2+len(host):], uint16(port))
+	return buf, nil
+}
+
+func DecodeAddr(b []byte) (string, int, error) {
+	if len(b) < 2 {
+		return "", 0, errors.New("short address")
+	}
+	switch b[0] {
+	case AddrIPv4:
+		if len(b) < 7 {
+			return "", 0, errors.New("short ipv4")
+		}
+		return net.JoinHostPort(net.IP(b[1:5]).String(), strconv.Itoa(int(binary.BigEndian.Uint16(b[5:7])))), 7, nil
+	case AddrIPv6:
+		if len(b) < 19 {
+			return "", 0, errors.New("short ipv6")
+		}
+		return net.JoinHostPort(net.IP(b[1:17]).String(), strconv.Itoa(int(binary.BigEndian.Uint16(b[17:19])))), 19, nil
+	case AddrDomain:
+		dlen := int(b[1])
+		need := 2 + dlen + 2
+		if len(b) < need {
+			return "", 0, errors.New("short domain")
+		}
+		return net.JoinHostPort(string(b[2:2+dlen]), strconv.Itoa(int(binary.BigEndian.Uint16(b[2+dlen:need])))), need, nil
+	default:
+		return "", 0, fmt.Errorf("unknown atyp 0x%02x", b[0])
+	}
+}
+
+func EncodeUDPPacket(assocID uint32, addr string, data []byte) ([]byte, error) {
+	ab, err := EncodeAddr(addr)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 4+len(ab)+len(data))
+	binary.BigEndian.PutUint32(buf[0:4], assocID)
+	copy(buf[4:4+len(ab)], ab)
+	copy(buf[4+len(ab):], data)
+	return buf, nil
+}
+
+func DecodeUDPPacket(b []byte) (assocID uint32, addr string, data []byte, err error) {
+	if len(b) < 6 {
+		return 0, "", nil, errors.New("short udp packet")
+	}
+	assocID = binary.BigEndian.Uint32(b[0:4])
+	var n int
+	addr, n, err = DecodeAddr(b[4:])
+	if err != nil {
+		return 0, "", nil, err
+	}
+	return assocID, addr, b[4+n:], nil
+}
+
+func BuildClientTLSConfig(sni string, insecure bool, pinSHA256 string, nextProtos []string) *tls.Config {
+	cleanPin := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(pinSHA256), ":", ""))
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		ServerName: sni,
+		NextProtos: nextProtos,
+	}
+	if cleanPin != "" {
+		cfg.InsecureSkipVerify = true
+		cfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			if len(rawCerts) == 0 {
+				return errors.New("peer presented no certificate")
+			}
+			sum := sha256.Sum256(rawCerts[0])
+			got := hex.EncodeToString(sum[:])
+			if got != cleanPin {
+				return fmt.Errorf("whynet pinSHA256 mismatch: got %s, want %s", got, cleanPin)
+			}
+			return nil
+		}
+	} else if insecure {
+		cfg.InsecureSkipVerify = true
+	}
+	return cfg
+}
+
+var ErrReorderOverflow = errors.New("whynet reorder window exceeded")
+
+type ReorderBuffer struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	nextSeq uint32
+	pending map[uint32][]byte
+	ready   [][]byte
+	cur     []byte
+	finSet  bool
+	finSeq  uint32
+	closed  bool
+	err     error
+}
+
+func NewReorderBuffer() *ReorderBuffer {
+	rb := &ReorderBuffer{
+		nextSeq: 1,
+		pending: make(map[uint32][]byte),
+	}
+	rb.cond = sync.NewCond(&rb.mu)
+	return rb
+}
+
+func (rb *ReorderBuffer) Push(seq uint32, data []byte) error {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	if rb.closed {
+		return io.ErrClosedPipe
+	}
+	if seq == 0 || seq < rb.nextSeq {
+		return nil
+	}
+	if _, exists := rb.pending[seq]; exists {
+		return nil
+	}
+	if seq-rb.nextSeq >= MaxReorderWindow {
+		return ErrReorderOverflow
+	}
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	if seq == rb.nextSeq {
+		if len(cp) > 0 {
+			rb.ready = append(rb.ready, cp)
+		}
+		rb.nextSeq++
+		rb.drainLocked()
+		rb.cond.Broadcast()
+		return nil
+	}
+	rb.pending[seq] = cp
+	return nil
+}
+
+func (rb *ReorderBuffer) PushFin(finSeq uint32) {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	if !rb.finSet || finSeq < rb.finSeq {
+		rb.finSet = true
+		rb.finSeq = finSeq
+	}
+	rb.drainLocked()
+	rb.cond.Broadcast()
+}
+
+func (rb *ReorderBuffer) CloseWithError(err error) {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	if rb.closed {
+		return
+	}
+	rb.closed = true
+	if err == nil {
+		err = io.EOF
+	}
+	rb.err = err
+	rb.cond.Broadcast()
+}
+
+func (rb *ReorderBuffer) drainLocked() {
+	for {
+		chunk, ok := rb.pending[rb.nextSeq]
+		if !ok {
+			break
+		}
+		delete(rb.pending, rb.nextSeq)
+		if len(chunk) > 0 {
+			rb.ready = append(rb.ready, chunk)
+		}
+		rb.nextSeq++
+	}
+}
+
+func (rb *ReorderBuffer) Read(p []byte) (int, error) {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	for {
+		if len(rb.cur) > 0 {
+			n := copy(p, rb.cur)
+			rb.cur = rb.cur[n:]
+			return n, nil
+		}
+		if len(rb.ready) > 0 {
+			rb.cur = rb.ready[0]
+			rb.ready[0] = nil
+			rb.ready = rb.ready[1:]
+			continue
+		}
+		if rb.finSet && rb.nextSeq >= rb.finSeq {
+			return 0, io.EOF
+		}
+		if rb.closed {
+			return 0, rb.err
+		}
+		rb.cond.Wait()
+	}
+}
